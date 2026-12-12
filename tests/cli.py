@@ -2,10 +2,12 @@
 import os
 from pathlib import Path
 import pty
+import select
 import shutil
 import subprocess
 import tempfile
 import termios
+import time
 import tomllib
 import unittest
 
@@ -49,6 +51,57 @@ class CliTests(unittest.TestCase):
         finally:
             os.close(master)
             os.close(slave)
+
+    def run_studio(self, keys, *args):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        termios.tcsetwinsize(slave, (24, 80))
+        original = termios.tcgetattr(slave)
+        with subprocess.Popen(
+            [str(self.binary), "--configure", "--desktop", "generic", "--color",
+             "--no-animation", *args],
+            stdin=slave, stdout=subprocess.PIPE, stderr=slave, start_new_session=True,
+            env={**self.env, "TERM": "xterm-256color", "LC_ALL": "C.UTF-8"},
+        ) as process:
+            def wait_for(marker):
+                output = bytearray()
+                deadline = time.monotonic() + 10
+                while marker not in output:
+                    if time.monotonic() > deadline or process.poll() is not None:
+                        self.fail(f"Missing {marker!r} in {output[-300:]!r}")
+                    if select.select([master], [], [], 0.1)[0]:
+                        output.extend(os.read(master, 65536))
+            try:
+                wait_for(b"Choose an edge")
+                termios.tcsetwinsize(slave, (13, 32))
+                wait_for(b"minimum")
+                termios.tcsetwinsize(slave, (14, 32))
+                wait_for(b"Choose an edge")
+                os.write(master, keys)
+                wait_for(b"\x1b[?1049l")
+                stdout, _ = process.communicate(timeout=10)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+            self.assertEqual(process.returncode, 0)
+            self.assertEqual(termios.tcgetattr(slave), original)
+            return stdout.decode()
+
+    def test_pixel_studio_preview_and_undo(self):
+        # Assign two fingers, clear the same gesture, undo, then save a preview.
+        self.run_studio(b"\r\x1b[C\r/brightness up\r\r\r0\ru16\r\t\r", "--toml")
+        self.assertEqual(self.config.read_text(), self.original)
+        preview = next(self.config.parent.glob("config.preview.*.toml"))
+        config = tomllib.loads(preview.read_text())
+        self.assertEqual(config["bindings"], [dict(zone="left", fingers=2,
+                         gesture="swipe_up", action="command", cmd="brightnessctl set 10%+")])
+
+    def test_pixel_studio_nix_stdout(self):
+        output = self.run_studio(b"\r\r31\recho quiz!\r\r16\r\t\r", "--nixos")
+        self.assertIn('cmd = "echo quiz!"', output)
+        self.assertNotIn("\x1b", output)
+        self.assertEqual(self.config.read_text(), self.original)
 
     def test_help_version_and_unknown_options_do_not_start_daemon(self):
         for args, expected in [(('--help',), '--configure'), (('-h',), 'Usage:'),
@@ -281,11 +334,73 @@ class CliTests(unittest.TestCase):
         for args in [('--restart', '--stop'), ('--stop', '--restart'),
                      ('--status', '--restart'), ('--restart', '--configure'),
                      ('--stop', '--unknown'), ('--config', 'a', '--restart'),
-                     ('--stop', '--config', 'a')]:
+                     ('--stop', '--config', 'a'), ('--config', 'a', '--list-displays')]:
             with self.subTest(args=args):
                 code, stdout, stderr = self.run_cli(*args, env=env)
                 self.assertNotEqual(code, 0)
                 self.assertFalse((self.directory / 'service-calls').exists())
+
+    def test_list_displays_parses_external_ddcutil_monitors(self):
+        tools = self.directory / 'tools'
+        tools.mkdir(exist_ok=True)
+        fake_ddcutil = tools / 'ddcutil'
+        fake_ddcutil.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "detect" ]; then\n'
+            '  cat <<\'EOF\'\n'
+            'Display 1\n'
+            '   I2C bus:  /dev/i2c-4\n'
+            '   DRM connector: card1-DP-1\n'
+            '   EDID synopsis:\n'
+            '      Model: DELL U2723QE\n'
+            'EOF\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$3" = "getvcp" ]; then\n'
+            '  echo "VCP 10 C 65 100"\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 1\n'
+        )
+        fake_ddcutil.chmod(0o755)
+        env = {**self.env, 'PATH': str(tools) + ':' + os.environ['PATH']}
+        code, stdout, stderr = self.run_cli('--list-displays', env=env)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn('external\tDP-1\t/dev/i2c-4\t65%\tDELL U2723QE\t(target = "DP-1")', stdout)
+        self.assertNotIn('Starting Bezel daemon', stderr)
+
+    def test_brightness_config_validation_and_studio_preservation(self):
+        existing = self.original + (
+            '\n[brightness]\nmin = 5\nmax = 95\n'
+            '\n[[bindings]]\nzone = "right"\nfingers = 2\ngesture = "slide_up"\n'
+            'action = "brightness"\ntarget = "DP-1"\ndelta = "+5%"\n'
+            '\n[[bindings]]\nzone = "right"\nfingers = 3\ngesture = "tap"\n'
+            'action = "brightness"\ntarget = "all"\nsync = true\n'
+        )
+        self.config.write_text(existing)
+        code, stdout, stderr = self.run_cli('--check-config')
+        self.assertEqual(code, 0, stderr)
+        self.assertIn('Configuration valid', stdout)
+
+        # Round-trip through Gesture Studio preserving [brightness] and brightness bindings.
+        code, stdout, stderr = self.run_cli(
+            '--configure', '--plain', '--no-color', '--toml', '--desktop', 'generic',
+            answers=['4', '1'],
+        )
+        self.assertEqual(code, 0, stderr)
+        loaded = tomllib.loads(self.config.read_text())
+        self.assertEqual(loaded['brightness'], {'min': 5, 'max': 95})
+        by_key = {(b['fingers'], b['gesture']): b for b in loaded['bindings']}
+        self.assertEqual(by_key[(2, 'slide_up')], dict(
+            zone='right', fingers=2, gesture='slide_up',
+            action='brightness', target='DP-1', delta='+5%',
+        ))
+        self.assertEqual(by_key[(3, 'tap')], dict(
+            zone='right', fingers=3, gesture='tap',
+            action='brightness', target='all', sync=True,
+        ))
+        check, stdout, stderr = self.run_cli('--check-config')
+        self.assertEqual(check, 0, stderr)
 
 
 if __name__ == '__main__':

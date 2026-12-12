@@ -44,11 +44,11 @@ Then reload udev rules with `sudo udevadm control --reload-rules && sudo udevadm
 
 Bezel looks for its configuration at `~/.config/bezel/config.toml`.
 
-On first install, `install.sh` opens **Gesture Studio**. Choose your desktop, then **Customize this edge → finger count → gesture → action**. Assign different controls to the same edge, keep the suggestions with Enter, or clear an edge. Hyprland, Niri, Sway, KDE Plasma, GNOME, and NixOS have logo previews; choosing NixOS asks for your compositor next.
+On first install, `install.sh` opens **Gesture Studio**. Choose your desktop, then an edge. The pixel trackpad previews each binding. Use ↑ and ↓ to move, ← and → to preview bindings on the selected edge, and Enter to edit. In the gesture list, ← and → change the finger count. Search actions with `/` or enter a preset number. Optional tuning defaults to Done.
 
-Use arrow keys or type a number, then press Enter. Escape goes back while preserving your choices. Action menus show eight entries per page; keep scrolling or enter an action number directly. Press R to replay an illustrated gesture preview. Optional tuning defaults to Done, so you can skip it with Enter.
+Press Escape to go back, U to undo the last binding change, and Tab from the edge list to review and save. Space replays a gesture, F opens orbit view, X separates the trackpad layers, and I replays the intro. Press `?` for controls or Q to quit without saving.
 
-The panel uses warm amber accents and previews that match the current step. It needs a UTF-8 terminal at least 80 columns × 24 rows; other terminals use numbered prompts. Terminal state is restored on exit, and shrinking the window switches to the numbered fallback.
+The layout fits UTF-8 terminals down to 32 columns × 14 rows. Smaller windows pause editing until you resize. Kitty and Ghostty use terminal graphics in local sessions. Other terminals use Unicode blocks. The preview stops animating after two cycles unless orbit view is open.
 
 To edit your gesture bindings again:
 
@@ -56,9 +56,9 @@ To edit your gesture bindings again:
 bezel --configure
 ```
 
-The flag requires v1.1.0 or later. Gesture Studio is included in the binary and requires Bash; editing an existing configuration also requires Python 3.11+. On NixOS, Bezel uses the packaged `bezel-onboard` helper with its bundled dependencies. From a cloned checkout, `./onboard.sh` still works.
+The flag requires v1.1.0 or later. Gesture Studio is included in the binary and requires Bash; editing an existing configuration also requires Python 3.11+. On NixOS, Bezel uses the packaged `bezel-onboard` helper with its bundled dependencies. From a checkout, run `cargo build --release` and then `./onboard.sh`. The script falls back to numbered prompts if it cannot find a compatible binary.
 
-Use `bezel --configure --plain` for numbered prompts, `--no-animation` to disable gesture animation, `--no-color` for monochrome, or `--color` to enable accents despite `NO_COLOR`. These options follow `--configure`; `bezel --help` lists them. The plain flow offers basic per-edge choices followed by an advanced multi-finger binding editor.
+Use `bezel --configure --plain` for numbered prompts, `--no-animation` to disable gesture animation, `--no-color` for monochrome numbered prompts, or `--color` to enable accents despite `NO_COLOR`. These options follow `--configure`; `bezel --help` lists them. The plain flow offers basic per-edge choices followed by an advanced multi-finger binding editor.
 
 On upgrades, the installer asks whether to run onboarding again. Existing configurations are kept unless you choose **Apply configuration**, which creates a backup. **Save preview only** writes a separate preview, and Cancel leaves your configuration untouched.
 
@@ -74,6 +74,7 @@ These options require v1.1.0 or later:
 bezel --help
 bezel --check-config
 bezel --list-devices
+bezel --list-displays
 bezel --status
 bezel --config ./gestures.toml
 bezel --config ./gestures.toml --check-config
@@ -83,6 +84,8 @@ bezel --config ./gestures.toml --configure --plain
 `--check-config` parses and validates bindings, recognition settings, and zones without opening input devices or running commands. A missing or invalid file returns a nonzero exit status. Without an explicit path, normal daemon startup still uses built-in defaults when the default file is missing; an explicit `--config PATH` must exist. The selected file is also used for reloads. Gesture Studio can create a missing file or edit an existing one at that path, with the usual preview and backup options.
 
 `--list-devices` lists readable trackpads with type-B multitouch slots, including their names, device paths, and slot counts. It excludes Bezel's virtual trackpad and direct-touch devices, and never grabs devices. Unreadable input devices are reported; if none can be identified and the scan is incomplete, the command fails. It does not accept `--config`.
+
+`--list-displays` lists controllable internal backlights (`/sys/class/backlight`) and external DDC/CI monitors (`ddcutil detect`), including their connector names, brightness percentages, and target selectors for `action = "brightness"`. It does not accept `--config`.
 
 `--status` requires systemd and queries the current user's `bezel.service`. It shows service state, PID, and open `/dev/input` paths when `/proc` permissions allow. It also validates the selected config on disk and prints its configured device. This config inspection does not prove which settings the running process loaded. Manually started daemons and differently named services are outside this status check. Inactive or uninstalled services are reported normally; a failed service query or invalid config returns a nonzero exit status.
 
@@ -211,14 +214,87 @@ Bezel captures the focused window when the first finger touches the edge. A focu
 
 Run `bezel --check-config` after editing. Bezel needs access to your session's IPC socket (`NIRI_SOCKET` on Niri, or `XDG_RUNTIME_DIR` and `HYPRLAND_INSTANCE_SIGNATURE` on Hyprland). Global bindings remain available when the compositor is unsupported or its socket cannot be reached.
 
+### Multi-monitor brightness
+
+Use the built-in `action = "brightness"` action to control laptop displays (via `brightnessctl` / `/sys/class/backlight`) and external monitors (via `ddcutil` over DDC/CI) from the same config. Rapid slides and swipes are coalesced and serialized per display so DDC/CI monitors stay responsive without I2C bus contention, while internal and external displays update in parallel.
+
+Run `bezel --list-displays` to see detected displays and their target names:
+
+```sh
+bezel --list-displays
+```
+
+Choose what a binding controls with `target` (defaults to `"all"`) and one of:
+
+- `delta` — relative step like `"+10%"`, `"-5%"`, `"10%+"`.
+- `set` — absolute percentage like `"50%"` or `50`.
+- `sync` — set all target displays to the same brightness: `true` (matches the focused monitor on Niri/Hyprland, falling back to the internal or first display), `"focused"`, `"internal"`, `"external"`, `"average"`, or a specific display selector like `"eDP-1"`.
+
+- `"all"` — adjust all detected internal and external monitors together.
+- `"focused"` — adjust only the currently focused monitor (requires Niri or Hyprland IPC, like Context Swipes).
+- `"internal"` — adjust internal laptop backlight(s) only.
+- `"external"` — adjust external DDC/CI monitor(s) only.
+- A specific display — connector name (`"eDP-1"`, `"DP-1"`, `"HDMI-A-1"`), monitor model substring (`"DELL U2723QE"`), `backlight:<name>`, `ddc:<number>`, or `bus:<i2c_bus>`.
+
+```toml
+[brightness]
+min = 5    # optional floor (0–100, default 0)
+max = 100  # optional ceiling (0–100, default 100)
+
+# Synced: 1 finger along the right edge slides both monitors together
+[[bindings]]
+zone = "right"
+fingers = 1
+gesture = "slide_up"
+action = "brightness"
+target = "all"
+delta = "+5%"
+
+[[bindings]]
+zone = "right"
+fingers = 1
+gesture = "slide_down"
+action = "brightness"
+target = "all"
+delta = "-5%"
+
+# Independent: 2 fingers control only the external monitor (or a specific connector like "DP-1")
+[[bindings]]
+zone = "right"
+fingers = 2
+gesture = "swipe_up"
+action = "brightness"
+target = "external"
+delta = "+10%"
+
+[[bindings]]
+zone = "right"
+fingers = 2
+gesture = "swipe_down"
+action = "brightness"
+target = "external"
+delta = "-10%"
+
+# Sync both monitors to the same brightness on a 3-finger tap
+[[bindings]]
+zone = "right"
+fingers = 3
+gesture = "tap"
+action = "brightness"
+target = "all"
+sync = true
+```
+
+For external monitors, install `ddcutil`, ensure the `i2c-dev` kernel module is loaded, and grant your user access to `/dev/i2c-*` (usually by joining the `i2c` group and logging back in; on NixOS, enable `hardware.i2c.enable = true` and add `"i2c"` to `extraGroups`). Make sure DDC/CI is enabled in your monitor's on-screen menu.
+
 ### Action presets
 
-Gesture Studio offers up to **30 presets**, with **31** reserved for a custom shell command. The original preset numbers 1–16 are unchanged. Available actions depend on your compositor and installed tools.
+Gesture Studio offers up to **39 presets** (1–30 and 32–40), with **31** reserved for a custom shell command. The original preset numbers 1–31 are unchanged. Available actions depend on your compositor and installed tools.
 
 | Numbers | Actions |
 | --- | --- |
 | 1–3, 11 | Volume up/down, mute speakers, mute microphone |
-| 4–5 | Brightness up/down |
+| 4–5 | Brightness up/down (`brightnessctl`) |
 | 6–10 | Play/pause, next/previous track, seek forward/backward 10 seconds |
 | 12–15 | Previous/next workspace, move window to previous/next workspace |
 | 16 | Toggle Hyprland magic workspace |
@@ -231,6 +307,7 @@ Gesture Studio offers up to **30 presets**, with **31** reserved for a custom sh
 | 29 | Open clipboard history |
 | 30 | Toggle Do Not Disturb |
 | 31 | Custom shell command |
+| 32–40 | Multi-monitor brightness up/down (all, focused, external, internal) and sync |
 
 Window and workspace presets use commands for Hyprland, Niri, or Sway. Hyprland presets use the Lua dispatcher syntax for 0.55+; older releases can use custom commands. Plasma, GNOME, and generic desktops omit unsupported window/workspace choices.
 

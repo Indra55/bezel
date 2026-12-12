@@ -23,10 +23,13 @@ in
 
     # Optional: shared defaults and explicit finger-count bindings.
     # recognition = { join_ms = 80; hold_ms = 500; step_distance = 0.03; };
+    # brightness = { min = 5; max = 100; };
     # bindings = [
     #   ((mkCmd "${pkgs.wireplumber}/bin/wpctl set-volume @DEFAULT_SINK@ 2%+") // {
     #     zone = "left"; fingers = 2; gesture = "slide_up"; step_distance = 0.03;
     #   })
+    #   { zone = "right"; fingers = 1; gesture = "slide_up"; action = "brightness"; target = "all"; delta = "+5%"; }
+    #   { zone = "right"; fingers = 2; gesture = "swipe_up"; action = "brightness"; target = "external"; delta = "+10%"; }
     # ];
 
     gestures = {

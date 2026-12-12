@@ -92,7 +92,7 @@ fi
 
 ask() {
     local prompt="$1"
-    if [ "$ui_frontend" -eq 1 ]; then panel_input "$prompt" "${ui_input_initial:-}"; return; fi
+    if [ "$ui_frontend" -eq 1 ]; then panel_input "$prompt"; return; fi
     printf '%s' "$prompt" >&2
     case "$input_source" in
         stdin) IFS= read -r answer || answer="" ;;
@@ -240,7 +240,50 @@ action_name() {
         25) echo 'Open terminal' ;; 26) echo 'Lock screen' ;;
         27) echo 'Screenshot selected region' ;; 28) echo 'Screenshot entire screen' ;;
         29) echo 'Open clipboard history' ;; 30) echo 'Toggle Do Not Disturb' ;;
+        32) echo 'All monitors brightness up (+10%)' ;;
+        33) echo 'All monitors brightness down (-10%)' ;;
+        34) echo 'Focused monitor brightness up (+10%)' ;;
+        35) echo 'Focused monitor brightness down (-10%)' ;;
+        36) echo 'External monitors brightness up (+10%)' ;;
+        37) echo 'External monitors brightness down (-10%)' ;;
+        38) echo 'Internal display brightness up (+10%)' ;;
+        39) echo 'Internal display brightness down (-10%)' ;;
+        40) echo 'Sync all monitors to same brightness' ;;
     esac
+}
+
+action_brightness() {
+    case "$1" in
+        32) printf 'all\tdelta\t+10%%' ;;
+        33) printf 'all\tdelta\t-10%%' ;;
+        34) if context_swipes_available; then printf 'focused\tdelta\t+10%%'; fi ;;
+        35) if context_swipes_available; then printf 'focused\tdelta\t-10%%'; fi ;;
+        36) printf 'external\tdelta\t+10%%' ;;
+        37) printf 'external\tdelta\t-10%%' ;;
+        38) printf 'internal\tdelta\t+10%%' ;;
+        39) printf 'internal\tdelta\t-10%%' ;;
+        40) printf 'all\tsync\ttrue' ;;
+    esac
+}
+
+action_available() {
+    [ -n "$(action_command "$1")" ] || [ -n "$(action_brightness "$1")" ]
+}
+
+brightness_summary() {
+    local target kind value
+    IFS=$'\t' read -r target kind value <<< "$1"
+    if [ "$kind" = set ]; then
+        printf 'Brightness %s = %s' "$target" "$value"
+    elif [ "$kind" = sync ]; then
+        if [ "$value" = true ]; then
+            printf 'Sync brightness (%s)' "$target"
+        else
+            printf 'Sync brightness (%s -> %s)' "$target" "$value"
+        fi
+    else
+        printf 'Brightness %s %s' "$target" "$value"
+    fi
 }
 
 action_command() {
@@ -323,15 +366,15 @@ draw_trackpad() {
 show_actions() {
     local id
     printf '\nPick what a gesture does:\n  0) Leave unused\n' >&2
-    for id in {1..30}; do
-        if [ -n "$(action_command "$id")" ]; then
+    for id in {1..30} {32..40}; do
+        if action_available "$id"; then
             printf ' %2d) %s\n' "$id" "$(action_name "$id")" >&2
         fi
     done
 }
 
 # Advanced bindings override the quick setup's single-finger entries.
-declare -A advanced_commands=() advanced_tuning=()
+declare -A advanced_commands=() advanced_brightness=() advanced_tuning=()
 declare -A recognition=( [join_ms]=80 [swipe_distance]=0.05 [tap_distance]=0.02 [tap_ms]=200 [double_tap_ms]=300 [hold_ms]=500 [step_distance]=0.03 )
 recognition_keys=(join_ms swipe_distance tap_distance tap_ms double_tap_ms hold_ms step_distance)
 gesture_names=(tap double_tap hold swipe_up swipe_down swipe_left swipe_right swipe_up_left swipe_up_right swipe_down_left swipe_down_right slide_up slide_down slide_left slide_right)
@@ -363,20 +406,43 @@ try:
                 raise ValueError("NUL characters cannot be edited")
             sys.stdout.buffer.write((kind + "\0" + key + "\0" + value + "\0").encode())
 
+        def brightness_spec(entry):
+            target = entry.get("target", "all")
+            present = [k for k in ("delta", "set", "sync") if k in entry]
+            if len(present) != 1:
+                raise ValueError("Unsupported brightness binding")
+            kind = present[0]
+            val = entry[kind]
+            if kind == "sync" and isinstance(val, bool):
+                if not val:
+                    raise ValueError("Unsupported brightness binding")
+                return f"{target}\tsync\ttrue"
+            return f"{target}\t{kind}\t{val}"
+
         for edge, gestures in source.get("gestures", {}).items():
             if edge not in edges:
                 raise ValueError(f"Unknown edge: {edge}")
             for direction, action in gestures.items():
-                if direction not in {"up", "down", "left", "right", "tap"} or action.get("action") != "command":
+                if direction not in {"up", "down", "left", "right", "tap"}:
                     raise ValueError("Unsupported legacy gesture")
                 gesture = "tap" if direction == "tap" else "swipe_" + direction
-                record("command", f"{edge}.1.{gesture}", action["cmd"])
+                if action.get("action") == "command":
+                    record("command", f"{edge}.1.{gesture}", action["cmd"])
+                elif action.get("action") == "brightness":
+                    record("brightness", f"{edge}.1.{gesture}", brightness_spec(action))
+                else:
+                    raise ValueError("Unsupported legacy gesture")
         for binding in source.get("bindings", []):
             if (binding["zone"] not in edges or binding["fingers"] not in range(1, 5)
-                    or binding["gesture"] not in supported_gestures or binding.get("action") != "command"):
+                    or binding["gesture"] not in supported_gestures):
                 raise ValueError("Unsupported binding")
             key = f"{binding['zone']}.{binding['fingers']}.{binding['gesture']}"
-            record("command", key, binding["cmd"])
+            if binding.get("action") == "command":
+                record("command", key, binding["cmd"])
+            elif binding.get("action") == "brightness":
+                record("brightness", key, brightness_spec(binding))
+            else:
+                raise ValueError("Unsupported binding")
             for setting in ("join_ms", "swipe_distance", "tap_distance", "tap_ms",
                             "double_tap_ms", "hold_ms", "step_distance"):
                 if setting in binding:
@@ -454,7 +520,8 @@ load_existing() {
     bindings=()
     while IFS= read -r -d '' kind && IFS= read -r -d '' key && IFS= read -r -d '' value; do
         case "$kind" in
-            command) advanced_commands[$key]="$value" ;;
+            command) advanced_commands[$key]="$value"; unset 'advanced_brightness[$key]' ;;
+            brightness) advanced_brightness[$key]="$value"; advanced_commands[$key]="$(brightness_summary "$value")" ;;
             tuning) advanced_tuning[$key]="$value" ;;
             recognition) recognition[$key]="$value" ;;
         esac
@@ -507,6 +574,7 @@ read_setting() {
 
 remove_advanced_binding() {
     unset 'advanced_commands[$key]'
+    unset 'advanced_brightness[$key]'
     for setting in "${recognition_keys[@]}"; do unset 'advanced_tuning[$key.$setting]'; done
     if [ "$fingers" = 1 ]; then
         case "$gesture" in
@@ -526,7 +594,7 @@ escape_command() {
 }
 
 emit_advanced() {
-    local format="$1" key edge fingers gesture setting cmd
+    local format="$1" key edge fingers gesture setting cmd target kind val
     if [ "$format" = nix ]; then printf '  recognition = {\n'; else printf '\n[recognition]\n'; fi
     for setting in "${recognition_keys[@]}"; do
         if [ "$format" = nix ]; then printf '    %s = %s;\n' "$setting" "${recognition[$setting]}"
@@ -535,11 +603,30 @@ emit_advanced() {
     if [ "$format" = nix ]; then printf '  };\n  bindings = [\n'; fi
     for key in "${!advanced_commands[@]}"; do
         IFS=. read -r edge fingers gesture <<< "$key"
-        cmd="$(escape_command "${advanced_commands[$key]}" "$format")"
-        if [ "$format" = nix ]; then
-            printf '    { zone = "%s"; fingers = %s; gesture = "%s"; action = "command"; cmd = "%s";\n' "$edge" "$fingers" "$gesture" "$cmd"
+        if [ -n "${advanced_brightness[$key]:-}" ]; then
+            IFS=$'\t' read -r target kind val <<< "${advanced_brightness[$key]}"
+            target="$(escape_command "$target" "$format")"
+            if [ "$kind" = sync ] && [ "$val" = true ]; then
+                if [ "$format" = nix ]; then
+                    printf '    { zone = "%s"; fingers = %s; gesture = "%s"; action = "brightness"; target = "%s"; sync = true;\n' "$edge" "$fingers" "$gesture" "$target"
+                else
+                    printf '\n[[bindings]]\nzone = "%s"\nfingers = %s\ngesture = "%s"\naction = "brightness"\ntarget = "%s"\nsync = true\n' "$edge" "$fingers" "$gesture" "$target"
+                fi
+            else
+                val="$(escape_command "$val" "$format")"
+                if [ "$format" = nix ]; then
+                    printf '    { zone = "%s"; fingers = %s; gesture = "%s"; action = "brightness"; target = "%s"; %s = "%s";\n' "$edge" "$fingers" "$gesture" "$target" "$kind" "$val"
+                else
+                    printf '\n[[bindings]]\nzone = "%s"\nfingers = %s\ngesture = "%s"\naction = "brightness"\ntarget = "%s"\n%s = "%s"\n' "$edge" "$fingers" "$gesture" "$target" "$kind" "$val"
+                fi
+            fi
         else
-            printf '\n[[bindings]]\nzone = "%s"\nfingers = %s\ngesture = "%s"\naction = "command"\ncmd = "%s"\n' "$edge" "$fingers" "$gesture" "$cmd"
+            cmd="$(escape_command "${advanced_commands[$key]}" "$format")"
+            if [ "$format" = nix ]; then
+                printf '    { zone = "%s"; fingers = %s; gesture = "%s"; action = "command"; cmd = "%s";\n' "$edge" "$fingers" "$gesture" "$cmd"
+            else
+                printf '\n[[bindings]]\nzone = "%s"\nfingers = %s\ngesture = "%s"\naction = "command"\ncmd = "%s"\n' "$edge" "$fingers" "$gesture" "$cmd"
+            fi
         fi
         for setting in "${recognition_keys[@]}"; do
             if [ -n "${advanced_tuning[$key.$setting]:-}" ]; then
@@ -554,12 +641,32 @@ emit_advanced() {
 
 
 emit_bindings() {
-    local format="$1" edge direction key id cmd
+    local format="$1" edge direction key id cmd spec target kind val
     for edge in left right top bottom; do
         for direction in up down left right tap; do
             key="$edge.$direction"
             id="${bindings[$key]:-0}"
             [ "$id" -ne 0 ] || continue
+            spec="$(action_brightness "$id")"
+            if [ -n "$spec" ]; then
+                IFS=$'\t' read -r target kind val <<< "$spec"
+                target="$(escape_command "$target" "$format")"
+                if [ "$kind" = sync ] && [ "$val" = true ]; then
+                    if [ "$format" = nix ]; then
+                        printf '    %s.%s = { action = "brightness"; target = "%s"; sync = true; };\n' "$edge" "$direction" "$target"
+                    else
+                        printf '\n[gestures.%s.%s]\naction = "brightness"\ntarget = "%s"\nsync = true\n' "$edge" "$direction" "$target"
+                    fi
+                else
+                    val="$(escape_command "$val" "$format")"
+                    if [ "$format" = nix ]; then
+                        printf '    %s.%s = { action = "brightness"; target = "%s"; %s = "%s"; };\n' "$edge" "$direction" "$target" "$kind" "$val"
+                    else
+                        printf '\n[gestures.%s.%s]\naction = "brightness"\ntarget = "%s"\n%s = "%s"\n' "$edge" "$direction" "$target" "$kind" "$val"
+                    fi
+                fi
+                continue
+            fi
             cmd="$(action_command "$id")"
             cmd="${cmd//\\/\\\\}"
             cmd="${cmd//\"/\\\"}"
@@ -686,8 +793,8 @@ for edge in left right top bottom; do
                     while :; do
                         ask "$edge / $direction [$(action_name "$current"); Enter keeps]: "
                         if [ -z "$answer" ]; then break; fi
-                        if [[ "$answer" =~ ^([0-9]|[12][0-9]|30)$ ]] && {
-                            [ "$answer" = 0 ] || [ -n "$(action_command "$answer")" ];
+                        if [[ "$answer" =~ ^([0-9]|[12][0-9]|3[02-9]|40)$ ]] && {
+                            [ "$answer" = 0 ] || action_available "$answer";
                         }; then
                             if [ "$answer" -eq 0 ]; then unset 'bindings[$key]';
                             else bindings[$key]="$answer"; fi
@@ -734,11 +841,17 @@ if [ "$input_source" != none ]; then
                     if [ -z "$answer" ]; then break; fi
                     if [ "$answer" = 31 ]; then
                         ask 'Shell command: '
-                        if [[ "$answer" =~ [^[:space:]] ]]; then advanced_commands[$key]="$answer"; break; fi
+                        if [[ "$answer" =~ [^[:space:]] ]]; then unset 'advanced_brightness[$key]'; advanced_commands[$key]="$answer"; break; fi
                     elif [ "$answer" = 0 ]; then remove_advanced_binding; break
-                    elif [[ "$answer" =~ ^([1-9]|[12][0-9]|30)$ ]]; then
+                    elif [[ "$answer" =~ ^([1-9]|[12][0-9]|3[02-9]|40)$ ]]; then
+                        spec="$(action_brightness "$answer")"
+                        if [ -n "$spec" ]; then
+                            advanced_brightness[$key]="$spec"
+                            advanced_commands[$key]="$(brightness_summary "$spec")"
+                            break
+                        fi
                         cmd="$(action_command "$answer")"
-                        if [ -n "$cmd" ]; then advanced_commands[$key]="$cmd"; break; fi
+                        if [ -n "$cmd" ]; then unset 'advanced_brightness[$key]'; advanced_commands[$key]="$cmd"; break; fi
                     fi
                     echo 'Choose an available action or enter a nonempty custom command.' >&2
                 done
@@ -790,13 +903,6 @@ set_desktop_defaults() {
 
 # The panel uses stderr for drawing and a dedicated terminal fd for input.
 # stdout remains available for declarative configuration output.
-ui_resized=1 ui_rows=24 ui_cols=80 ui_top=1 ui_left=1
-ui_edge=left ui_fingers=1 ui_gesture=swipe_up ui_action='' ui_notice=''
-ui_stage=1 ui_frame=0 ui_selected=0 ui_kind='' ui_title='' ui_digits=''
-ui_input_initial='' ui_editing=0 ui_text='' ui_cursor=0
-ui_preview=none ui_feedback='' ui_pending='' ui_desktop_preview=generic
-menu_labels=() menu_values=() ui_previous=() ui_lines=()
-
 panel_cleanup() {
     if [ -n "$ui_saved_stty" ]; then stty "$ui_saved_stty" <&"$ui_fd" 2>/dev/null || true; fi
     if [ "$ui_active" -eq 1 ]; then printf '\033[0m\033[?25h\033[?1049l' >&2; fi
@@ -804,484 +910,143 @@ panel_cleanup() {
     if [ -n "$generated" ] && [ -f "$generated" ]; then rm -f -- "$generated"; fi
 }
 
-panel_dimensions() {
-    local size
-    size="$(stty size <&"$ui_fd" 2>/dev/null)" || size='0 0'
-    read -r ui_rows ui_cols <<< "$size"
-    ui_rows=${ui_rows:-0}; ui_cols=${ui_cols:-0}
-    ui_top=$(( (ui_rows - 22) / 2 + 1 )); ui_left=$(( (ui_cols - 76) / 2 + 1 ))
-    ui_resized=0
-}
-
 panel_init() {
     [ "$plain_mode" -eq 0 ] && [ -t 2 ] && [ "$input_source" != none ] || return 1
     case "${TERM:-dumb}" in dumb|unknown|'') return 1 ;; esac
     case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *UTF-8*|*utf8*|*UTF8*|*utf-8*) ;; *) return 1 ;; esac
     command -v stty >/dev/null || return 1
+    [ -n "$ui_accent" ] || return 1
+    local dir candidate
+    local -a candidates=("${BEZEL_STUDIO_BIN:-}")
+    if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+        dir="$(dirname -- "${BASH_SOURCE[0]}")"
+        if [ -f "$dir/Cargo.toml" ]; then
+            candidates+=("$dir/target/release/bezel" "$dir/target/debug/bezel")
+        fi
+        if [[ "${BASH_SOURCE[0]}" = *bezel-onboard* ]]; then candidates+=("$dir/bezel"); fi
+    fi
+    candidates+=("$HOME/.local/bin/bezel" "$(type -P bezel || true)")
+    studio=''
+    for candidate in "${candidates[@]}"; do
+        if [ -x "$candidate" ] && [ "$("$candidate" --studio-menu --probe </dev/null 2>/dev/null)" = pixel-v1 ]; then
+            studio="$candidate"; break
+        fi
+    done
+    [ -n "${studio:-}" ] || return 1
     if [ "$input_source" = stdin ]; then exec {ui_fd}<&0; else exec {ui_fd}</dev/tty; fi
-    panel_dimensions
-    (( ui_rows >= 24 && ui_cols >= 80 )) || return 1
     ui_saved_stty="$(stty -g <&"$ui_fd")" || return 1
-    stty -echo -icanon min 1 time 0 <&"$ui_fd" || return 1
+    stty -echo -icanon -ixon -iexten min 1 time 0 <&"$ui_fd" || return 1
     ui_frontend=1 ui_active=1
     trap panel_cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-    trap 'ui_resized=1' WINCH
     printf '\033[?1049h\033[?25l\033[2J' >&2
 }
 
-panel_resize() {
-    [ "$ui_resized" -eq 1 ] || return 0
-    panel_dimensions
-    if (( ui_rows < 24 || ui_cols < 80 )); then
-        panel_cleanup
-        ui_saved_stty=''
-        ui_notice='Terminal is small; continuing with numbered prompts.'
-        printf '\n%s\n' "$ui_notice" >&2
-    elif [ "$ui_active" -eq 1 ]; then
-        printf '\033[2J' >&2
-        ui_previous=()
-    fi
-}
-
-# Render untrusted labels as text; command contents are never interpreted.
-panel_safe() {
-    safe_text="${1//[[:cntrl:]]/ }"
-}
-
-panel_fit() {
-    local text="$1" limit="$2" ch code width i
-    fitted='' fitted_width=0
-    for ((i=0;i<${#text};i++)); do
-        ch="${text:i:1}"; width=1
-        printf -v code '%d' "'$ch"
-        if (( (code>=0x300 && code<=0x36f) || (code>=0xfe00 && code<=0xfe0f) )); then width=0
-        elif (( (code>=0x1100 && code<=0x115f) || (code>=0x2e80 && code<=0xa4cf) ||
-            (code>=0xac00 && code<=0xd7a3) || (code>=0xf900 && code<=0xfaff) ||
-            (code>=0xff01 && code<=0xff60) || (code>=0x1f300 && code<=0x1faff) )); then width=2; fi
-        ((fitted_width+width<=limit)) || break
-        fitted+="$ch"; fitted_width=$((fitted_width+width))
-    done
-}
-
-panel_line() {
-    local row="$1" text="$2" style="${3:-$ui_soft}"
-    panel_safe "$text"; panel_fit "$safe_text" 72
-    printf -v "ui_lines[$row]" '%s│%s %s%*s %s│%s' "$ui_faint" "$style" "$fitted" "$((72-fitted_width))" '' "$ui_faint" "$ui_reset"
-}
-
-panel_columns() {
-    local row="$1" left="$2" right="$3" selected="${4:-0}" style="$ui_soft" left_width
-    panel_fit "$left" 33; left="$fitted" left_width="$fitted_width"
-    panel_safe "$right"; panel_fit "$safe_text" 36
-    [ "$selected" -eq 0 ] || style="$ui_accent"
-    printf -v "ui_lines[$row]" '%s│%s %s%*s %s│%s %s%*s %s│%s' "$ui_faint" "$ui_soft" "$left" "$((33-left_width))" '' "$ui_faint" "$style" "$fitted" "$((36-fitted_width))" '' "$ui_faint" "$ui_reset"
-}
-
-panel_context() {
-    local value="${menu_values[$ui_selected]}"
-    ui_preview=none
-    case "$ui_kind" in
-        desktop) ui_desktop_preview="$value" ;;
-        edge) ui_edge="$value"; ui_preview=edge ;;
-        edge_controls) ui_preview=edge ;;
-        fingers) ui_fingers="$value"; ui_preview=fingers ;;
-        gesture) if [ "$value" != "done" ]; then ui_gesture="$value"; ui_preview=gesture; else ui_preview=edge; fi ;;
-        action) ui_action="${menu_labels[$ui_selected]}"; ui_preview=pose ;;
-        direction)
-            if [ "$value" != "done" ]; then
-                ui_preview=gesture
-                ui_gesture="swipe_$value"; [ "$value" != tap ] || ui_gesture=tap
-                ui_action="$(action_name "${bindings[$ui_edge.$value]:-0}")"
-            fi ;;
-        review)
-            ui_notice=''
-            if [[ "$value" = binding:* ]]; then
-                ui_preview=gesture
-                IFS=. read -r ui_edge ui_fingers ui_gesture <<< "${value#binding:}"
-                ui_action="${advanced_commands[${value#binding:}]}"
-            elif [[ "$value" = legacy:* ]]; then
-                ui_preview=gesture
-                local edge direction
-                IFS=. read -r edge direction <<< "${value#legacy:}"
-                ui_edge="$edge" ui_fingers=1 ui_gesture="swipe_$direction"
-                [ "$direction" != tap ] || ui_gesture=tap
-                ui_action="$(action_name "${bindings[$edge.$direction]}")"
-            elif [ "$value" = 1 ] && [ "$declarative" -eq 0 ]; then
-                ui_notice='Saves controls with a backup; keeps device, zone and OSD settings.'
-            elif [ "$value" = context_swipes ]; then
-                ui_notice="$brave_status"
-            fi ;;
-    esac
-}
-
-panel_trackpad() {
-    local row col f x y dx=0 dy=0 phase="$ui_frame" mark='●' trail='·' offset
-    local -a cells=()
-    (( phase <= 8 )) || phase=8
-    case "$ui_gesture" in
-        *up*) dy=$((-phase / 2)) ;; *down*) dy=$((phase / 2)) ;;
-    esac
-    case "$ui_gesture" in
-        *left*) dx=$((-phase)) ;; *right*) dx=$phase ;;
-    esac
-    case "$ui_gesture" in
-        tap) if (( phase < 2 || phase > 5 )); then mark='○'; fi ;;
-        double_tap) if (( phase == 0 || phase == 3 || phase == 4 || phase >= 7 )); then mark='○'; fi ;;
-        hold) if (( phase < 8 )); then mark='○'; fi ;;
-    esac
-    local count="$ui_fingers" min_x max_x active_edge="$ui_edge"
-    case "$ui_preview" in
-        none) count=0; active_edge='' ;;
-        edge) count=0 ;;
-        fingers|pose) dx=0; dy=0; mark='○' ;;
-    esac
-    case "$ui_edge" in
-        left) min_x=2; max_x=$((2+(ui_fingers-1)*6)) ;;
-        right) min_x=$((25-(ui_fingers-1)*6)); max_x=25 ;;
-        *) min_x=4; max_x=$((4+(ui_fingers-1)*6)) ;;
-    esac
-    ((min_x+dx>=1)) || dx=$((1-min_x))
-    ((max_x+dx<=26)) || dx=$((26-max_x))
-    for ((f=0; f<count; f++)); do
-        case "$ui_edge" in
-            left) x=$((2+f*6)); y=3 ;;
-            right) x=$((25-f*6)); y=3 ;;
-            top) x=$((4+f*6)); y=1 ;;
-            bottom) x=$((4+f*6)); y=5 ;;
-        esac
-        case "$ui_gesture" in
-            *up*) if [[ "$ui_edge" = left || "$ui_edge" = right ]]; then y=5; fi ;;
-            *down*) if [[ "$ui_edge" = left || "$ui_edge" = right ]]; then y=1; fi ;;
-        esac
-        x=$((x+dx)); y=$((y+dy)); ((x>=1)) || x=1; ((x<=26)) || x=26
-        ((y>=0)) || y=0; ((y<=6)) || y=6
-        if [ "$ui_preview" = gesture ] && [[ "$ui_gesture" = swipe_* || "$ui_gesture" = slide_* ]] && ((phase>0 && phase<8)); then
-            offset=$((y*28+x))
-            if ((dx>0 && x>1)); then cells[offset-1]="$trail"
-            elif ((dx<0 && x<26)); then cells[offset+1]="$trail"
-            elif ((dy>0 && y>0)); then cells[offset-28]="$trail"
-            elif ((dy<0 && y<6)); then cells[offset+28]="$trail"; fi
-        fi
-        cells[y*28+x]="$mark"
-    done
-    pad_lines=('  ╭────────────────────────────╮')
-    if [ "$active_edge" = top ]; then pad_lines[0]='  ╭━━━━━━━━━━━━━━━━━━━━━━━━━━━━╮'; fi
-    for ((row=0; row<7; row++)); do
-        local line='  │'
-        [ "$active_edge" != left ] || line='  ┃'
-        for ((col=0; col<28; col++)); do line+="${cells[$((row*28+col))]:- }"; done
-        if [ "$active_edge" = right ]; then line+='┃'; else line+='│'; fi
-        pad_lines+=("$line")
-    done
-    if [ "$active_edge" = bottom ]; then pad_lines+=('  ╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯')
-    else pad_lines+=('  ╰────────────────────────────╯'); fi
-}
-
-# Terminal silhouettes of desktop marks; embedded so setup also works offline.
-# References: hypr.land, github.com/niri-wm/artwork, swaywm.org,
-# kde.org/stuff/clipart.php, brand.gnome.org.
-# Nix snowflake: github.com/NixOS/nixos-artwork/tree/master/logo (CC-BY).
-# Simon Frankau / Tim Cuthbertson; adapted to monochrome terminal characters.
-panel_desktop_logo() {
-    case "$ui_desktop_preview" in
-        hyprland) mapfile -t pad_lines <<'LOGO'
-              ▗  ▖
-             ▟▛  ▜▙▁
-           ▗█▘    ▝█▖
-          ▟▛        ▜▙
-         ▐▛          ▜▌
-         █▌          ▐▊
-         ▐▙          ▟▌
-          ▀▙▁      ▁▟▀
-           ▔▀▜▅▅▅▆▛▀▔
-LOGO
-            ;;
-        niri) mapfile -t pad_lines <<'LOGO'
-           ▗▇▇▅▃
-           ▐█████▄
-           ▐███████▖
-           ▐██▘▔▀▜██▖
-           ▐█▊    ▜█▋
-           ▝█▉    ▟█▘
-            ▔▀▘  ▝▀
-             ▄▆▆▆▆▄
-             ▜████▛
-LOGO
-            ;;
-        sway) mapfile -t pad_lines <<'LOGO'
-              ▂▃▄▅▁▂▃▃▃▂
-             ▀▀▔▗▇█████▂
-           ▄ ▅▛▘▗▔▔▀▀▀▔▔
-             ▂▖▝▔▗▆▀▀▂▃
-          ▁▖▀▔▀ ▔  ▝▀▀▔
-         ▗▚▃▄▄▃▄▅▆▆▅▄▂▁
-       ▃▊▝▐███████████▛▀▃
-        ▔▀▀▗▟▛▀██▀▜▙▖▀▀▔
-             ▔▀▀▀▀▔
-LOGO
-            ;;
-        plasma) mapfile -t pad_lines <<'LOGO'
-              ▐▇█▍  ▗▇▆▅
-          ▃▂  ▐██▍ ▟██▛▔
-         ▝██▇▊▐██▙███▘
-          ▐▛▔ ▐██▛██▙▖
-       ▗▇▇█▏  ▐██▍▝███▄
-       ▔▀▀█▖  ▐██▍  ▜██▙
-          ▟█▃▁▝▔▔ ▂▟▙▔▔
-         ▝█▛▀▀▇▆▆▛▀▀██
-              ▐█▉
-LOGO
-            ;;
-        gnome) mapfile -t pad_lines <<'LOGO'
-                   ▁▂▁
-            ▂▖▕▇▊ ▟███
-          ▃ ▜▊ ▀▘ ██▀
-          ▀▌ ▂▄▅▆▆▅▖
-           ▗███████▛
-           ██████▀▔
-           ▝███▘ ▗▆▆▏
-            ▝▜█▇▆██▀
-               ▔▔▔
-LOGO
-            ;;
-        nixos) mapfile -t pad_lines <<'LOGO'
-           ▗▖  ▗▃  ▂▂
-           ▝█▖  ▜█▄█▘
-         ▟▇▇██▇▇▖▜█▌  ▄
-           ▗▅     ▝▛▗█▛
-       ▐▇▇▇█▘      ▗██▇▇▋
-         ▟█▘▟▖     ▀▘
-         ▀  ▐█▙▝▇▇▇▇▇▇▌
-           ▗█▀█▙  ▝█▖
-           ▔▔  ▀▘  ▔▔
-LOGO
-            ;;
-        *) pad_lines=(
-            ''
-            '       ╭──────────────────╮'
-            '       │                  │'
-            '       │     WAYLAND      │'
-            '       │                  │'
-            '       ╰──────────────────╯'
-            '              ──┴──'
-            ''
-            ''
-        ) ;;
-    esac
-}
-
-panel_draw() {
-    local row line buffer='' page=$((ui_selected/8)) index label number selected hint
-    panel_resize
-    [ "$ui_active" -eq 1 ] || return 0
-    ui_lines=()
-    local rule='──────────────────────────────────────────────────────────────────────────'
-    ui_lines[0]="${ui_faint}╭${rule}╮${ui_reset}"
-    panel_line 1 "B E Z E L                                                   0$ui_stage / 04" "$ui_accent"
-    panel_line 2 ''
-    panel_line 3 ''
-    panel_line 4 "$ui_title" "$ui_accent"
-    panel_line 5 ''
-    if [ "$ui_kind" = desktop ]; then panel_desktop_logo; else panel_trackpad; fi
-    for ((row=0; row<9; row++)); do
-        index=$((page*8+row)); label='' selected=0
-        if ((row<8 && index<${#menu_labels[@]})); then
-            number=$((index+1)); [ "$ui_kind" != action ] || number="${menu_values[$index]}"
-            printf -v label '%2s  %s' "$number" "${menu_labels[$index]}"
-            if ((index==ui_selected)); then label="› $label"; selected=1; else label="  $label"; fi
-        elif ((row==8 && ${#menu_labels[@]}>8)); then label="  $((page+1)) / $(( (${#menu_labels[@]}+7)/8 ))"; fi
-        panel_columns "$((row+6))" "${pad_lines[$row]}" "$label" "$selected"
-    done
-    panel_line 15 ''
-    panel_line 16 ''
-    if [[ "$ui_preview" = gesture || "$ui_preview" = pose || "$ui_preview" = fingers ]]; then
-        local fingers_label="$ui_fingers fingers"
-        [ "$ui_fingers" != 1 ] || fingers_label='1 finger'
-        hint="${ui_edge^} · $fingers_label"
-        [ "$ui_preview" = fingers ] || hint+=" · ${ui_gesture//_/ }"
-        panel_line 15 "$hint"
-    fi
-    if [ "$ui_preview" = gesture ] && [ "$ui_gesture" = hold ]; then
-        local fill=$((ui_frame>8 ? 8 : ui_frame)) meter='' n
-        for ((n=0;n<8;n++)); do if ((n<fill)); then meter+='━'; else meter+='─'; fi; done
-        panel_line 16 "[$meter]" "$ui_accent"
-    elif [ "$ui_kind" = review ] && [ "$ui_preview" = gesture ]; then
-        panel_line 16 "$ui_action" "$ui_accent"
-    fi
-    panel_line 17 "$ui_notice"
-    panel_line 18 "${ui_digits:+Choice: $ui_digits}"
-    hint='↑↓ / #  Move    Enter  Select    Esc  Back'
-    [ "$ui_preview" != gesture ] || hint+='    R  Replay'
-    panel_line 19 "$hint"
-    panel_line 20 ''
-    ui_lines[21]="${ui_faint}╰${rule}╯${ui_reset}"
-    if [ "$ui_kind" = welcome ]; then
-        for ((row=5;row<=17;row++)); do panel_line "$row" ''; done
-        # Use the original wordmark, sized to the panel rather than the viewport.
-        for row in "${!welcome_logo[@]}"; do panel_line "$((row+6))" "${welcome_logo[$row]}" "$ui_soft"; done
-        panel_line 14 'Four edges. Your rules.' "$ui_accent"
-        panel_line 15 'A small control surface. Made yours.'
-        panel_line 17 "› $((ui_selected+1))  ${menu_labels[$ui_selected]}" "$ui_accent"
-    fi
-    if [ "$ui_editing" -eq 1 ]; then
-        local start=0 visible
-        ((ui_cursor<65)) || start=$((ui_cursor-64))
-        visible="${ui_text:$start:68}"
-        panel_line 18 "$visible" "$ui_accent"
-        panel_line 19 'Enter  Confirm    Esc  Back    Ctrl+U  Clear'
-    fi
-    for ((row=0;row<22;row++)); do
-        line="${ui_lines[$row]}"
-        if ((row>=6 && row<=14)) && [ "$ui_kind" != welcome ]; then
-            local glow="$ui_accent"
-            ((ui_frame>1)) || glow="$ui_halo"
-            line="${line//┃/$glow┃$ui_soft}"
-            line="${line//━/$glow━$ui_soft}"
-            line="${line//●/$ui_accent●$ui_soft}"
-        fi
-        ui_lines[row]="$line"
-        if [ "${ui_previous[$row]:-}" != "$line" ]; then
-            printf -v line '\033[%d;%dH%s' "$((ui_top+row))" "$ui_left" "$line"
-            buffer+="$line"
-        fi
-    done
-    ui_previous=("${ui_lines[@]}")
-    if [ "$ui_editing" -eq 1 ]; then
-        printf -v line '\033[%d;%dH\033[?25h' "$((ui_top+18))" "$((ui_left+2+ui_cursor-start))"
-        buffer+="$line"
-    fi
-    printf '%s' "$buffer" >&2
-}
-
-panel_key() {
-    local timeout="${1:-}" ch='' next='' sequence='' status=0
-    local -a args=(-s -N 1 -u "$ui_fd")
-    [ -z "$timeout" ] || args+=(-t "$timeout")
-    if [ -n "$ui_pending" ]; then ch="$ui_pending"; ui_pending=''
-    else IFS= read -r "${args[@]}" ch || status=$?; fi
-    ui_key=''
-    if ((status!=0)); then
-        if ((status==1)); then exit 130; fi
-        return 0
-    fi
-    case "$ch" in
-        $'\033')
-            if IFS= read -r -s -N 1 -t 0.04 -u "$ui_fd" next; then
-                if [[ "$next" = '[' || "$next" = O ]]; then
-                    while IFS= read -r -s -N 1 -t 0.04 -u "$ui_fd" next; do
-                        sequence+="$next"
-                        [[ "$next" = [A-Za-z~] ]] && break
-                        ((${#sequence}<8)) || break
-                    done
-                    case "$sequence" in A) ui_key=up ;; B) ui_key=down ;; C) ui_key=right ;; D) ui_key=left ;; H|1~) ui_key=home ;; F|4~) ui_key=end ;; 3~) ui_key=delete ;; esac
-                else ui_key=back; ui_pending="$next"; fi
-            else ui_key=back; fi ;;
-        $'\n'|$'\r') ui_key=enter ;;
-        $'\177'|$'\b') ui_key=erase ;;
-        $'\025') ui_key=clear ;;
-        $'\004') exit 130 ;;
-        *) ui_key="$ch" ;;
-    esac
-}
+ui_edge=left ui_fingers=1 ui_gesture=swipe_up ui_notice='' ui_feedback=''
+ui_input_initial='' ui_selected=0 ui_intro=1
+menu_labels=() menu_values=() ordered_keys=()
+declare -A effective_names=() effective_ids=() edge_labels=()
+declare -a preset_names=() preset_commands=() preset_specs=()
+pixel_gestures=(swipe_up swipe_down swipe_left swipe_right tap slide_up slide_down double_tap hold
+    swipe_up_left swipe_up_right swipe_down_left swipe_down_right slide_left slide_right)
 
 panel_menu() {
-    ui_title="$1" ui_kind="$2" ui_selected="${3:-0}" ui_digits='' ui_frame=0
-    ui_notice="$ui_feedback"; ui_feedback=''
-    ((ui_selected<${#menu_values[@]})) || ui_selected=0
-    [ "$animation" -eq 1 ] || ui_frame=8
-    local previous=-1 index number
-    while :; do
-        if ((previous!=ui_selected)); then
-            panel_context; previous=$ui_selected
-            ui_frame=8; if [ "$animation" -eq 1 ] && [ "$ui_preview" = gesture ]; then ui_frame=0; fi
+    local title="$1" kind="$2" initial="${3:-0}" result i key
+    local -a opts=()
+    if [ "$ui_intro" = 1 ]; then opts+=(--intro); ui_intro=0; fi
+    if [ "$animation" = 0 ]; then opts+=(--no-animation); fi
+    # NUL framing keeps arbitrary command text out of argv and shell syntax.
+    if ! result="$({
+        printf '%s\0' "$kind" "$title" "$initial" "$ui_edge" "$ui_fingers" "$ui_gesture" \
+            "${ui_notice:-$ui_feedback}" "$ui_input_initial" "${#menu_labels[@]}"
+        for i in "${!menu_labels[@]}"; do
+            printf '%s\0' "${menu_values[$i]}" "${menu_labels[$i]}"
+        done
+        if [[ "$kind" = edge || "$kind" = review ]]; then
+            for key in "${ordered_keys[@]}"; do printf '%s\0' "$key" "${effective_names[$key]}"; done
         fi
-        panel_draw
-        if [ "$ui_active" -eq 0 ]; then
-            printf '\n%s\n' "$ui_title" >&2
-            for index in "${!menu_labels[@]}"; do
-                number=$((index+1)); [ "$ui_kind" != action ] || number="${menu_values[$index]}"
-                printf ' %s) %s\n' "$number" "${menu_labels[$index]}" >&2
-            done
-            printf 'Choice [Enter keeps selection; b = back]: ' >&2
-            IFS= read -r -u "$ui_fd" answer || exit 130
-            [ "$answer" != b ] || return 1
-            if [ -z "$answer" ]; then answer="${menu_values[$ui_selected]}"; return 0; fi
-            ui_digits="$answer" ui_key=enter
-        else
-            if ((ui_frame<8)); then panel_key 0.09; else panel_key; fi
-        fi
-        case "$ui_key" in
-            up) ui_selected=$(( (ui_selected+${#menu_values[@]}-1)%${#menu_values[@]} )); ui_digits='' ;;
-            down) ui_selected=$(( (ui_selected+1)%${#menu_values[@]} )); ui_digits='' ;;
-            back) return 1 ;;
-            enter)
-                if [ -n "$ui_digits" ]; then
-                    local found=0
-                    for index in "${!menu_values[@]}"; do
-                        number=$((index+1)); [ "$ui_kind" != action ] || number="${menu_values[$index]}"
-                        if [ "$ui_digits" = "$number" ]; then ui_selected=$index; found=1; break; fi
-                    done
-                    if [ "$found" -eq 0 ]; then ui_notice='Choose one of the displayed numbers.'; ui_digits=''; continue; fi
-                fi
-                answer="${menu_values[$ui_selected]}"; ui_notice=''; return 0 ;;
-            r|R) ui_frame=8; if [ "$animation" -eq 1 ] && [ "$ui_preview" = gesture ]; then ui_frame=0; fi ;;
-            erase) ui_digits="${ui_digits%?}" ;;
-            [0-9])
-                if ((${#ui_digits}>=3)); then ui_digits=''; fi
-                ui_digits+="$ui_key"
-                for index in "${!menu_values[@]}"; do
-                    number=$((index+1)); [ "$ui_kind" != action ] || number="${menu_values[$index]}"
-                    if [ "$number" = "$ui_digits" ]; then ui_selected=$index; break; fi
-                done ;;
-            '') if ((ui_frame<8)); then ui_frame=$((ui_frame+1)); fi ;;
-        esac
-    done
+    } | "$studio" --studio-menu "${opts[@]}" 3<&"$ui_fd")"; then exit 1; fi
+    ui_notice='' ui_feedback=''
+    case "$result" in
+        quit) exit 0 ;;
+        back) return 1 ;;
+        'text '*) answer="${result#text }"; answer="${answer%!}" ;;
+        'select '*) ui_selected="${result#select }"; answer="${menu_values[$ui_selected]}" ;;
+        'finger '*) read -r answer ui_fingers ui_selected <<< "$result" ;;
+        'undo '*) ui_selected="${result#undo }"; answer=undo ;;
+        *) exit 1 ;;
+    esac
 }
 
 panel_input() {
-    local prompt="$1"
-    ui_notice=''
-    ui_text="$2" ui_cursor=${#2} ui_editing=1
-    ui_title="$prompt" ui_frame=8
-    while :; do
-        panel_draw
-        if [ "$ui_active" -eq 0 ]; then
-            printf '\n%s\nCurrent: %s\n[Enter keeps; b = back]: ' "$prompt" "$ui_text" >&2
-            IFS= read -r -u "$ui_fd" answer || exit 130
-            ui_editing=0
-            [ "$answer" != b ] || return 1
-            answer="${answer:-$ui_text}"
-            return 0
+    local -a menu_labels=("$1") menu_values=(input)
+    panel_menu "$1" input
+}
+
+panel_presets() {
+    local id
+    for id in {1..30} {32..40}; do
+        if (( id < 31 )); then
+            preset_commands[id]="$(action_command "$id")"
+            [ -n "${preset_commands[$id]}" ] || continue
+        else
+            preset_specs[id]="$(action_brightness "$id")"
+            [ -n "${preset_specs[$id]}" ] || continue
         fi
-        panel_key
-        case "$ui_key" in
-            enter) answer="$ui_text"; ui_editing=0; printf '\033[?25l' >&2; return 0 ;;
-            back) ui_editing=0; printf '\033[?25l' >&2; return 1 ;;
-            left) ((ui_cursor==0)) || ui_cursor=$((ui_cursor-1)) ;;
-            right) ((ui_cursor==${#ui_text})) || ui_cursor=$((ui_cursor+1)) ;;
-            home) ui_cursor=0 ;;
-            end) ui_cursor=${#ui_text} ;;
-            erase) if ((ui_cursor>0)); then ui_text="${ui_text:0:ui_cursor-1}${ui_text:ui_cursor}"; ui_cursor=$((ui_cursor-1)); fi ;;
-            delete) ui_text="${ui_text:0:ui_cursor}${ui_text:ui_cursor+1}" ;;
-            clear) ui_text='' ui_cursor=0 ;;
-            up|down|'') ;;
-            *) if [[ "$ui_key" != [[:cntrl:]] ]]; then ui_text="${ui_text:0:ui_cursor}$ui_key${ui_text:ui_cursor}"; ui_cursor=$((ui_cursor+1)); fi ;;
-        esac
+        preset_names[id]="$(action_name "$id")"
     done
 }
+
+panel_refresh() {
+    local edge fingers gesture key cmd id candidate name spec category
+    ordered_keys=() effective_names=() effective_ids=() edge_labels=()
+    for edge in left right top bottom; do
+        edge_labels[$edge]=Unused
+        for fingers in 1 2 3 4; do
+            for gesture in "${pixel_gestures[@]}"; do
+                key="$edge.$fingers.$gesture"
+                cmd="${advanced_commands[$key]:-}" spec="${advanced_brightness[$key]:-}"
+                if [ -n "$cmd" ]; then
+                    id=31
+                    for candidate in "${!preset_names[@]}"; do
+                        if [[ -n "$spec" && "$spec" = "${preset_specs[$candidate]:-}" ]] ||
+                           [[ -z "$spec" && "$cmd" = "${preset_commands[$candidate]:-}" ]]; then
+                            id="$candidate"; break
+                        fi
+                    done
+                elif [ "$fingers" = 1 ]; then
+                    id="${bindings[$edge.${gesture#swipe_}]:-0}"
+                    [ "$id" != 0 ] || continue
+                else continue; fi
+                name="${preset_names[$id]:-$cmd}"
+                ordered_keys+=("$key")
+                effective_ids[$key]="$id" effective_names[$key]="$name"
+                case "$id" in
+                    1|2|3|11) category=Audio ;;
+                    4|5|3[2-9]|40) category=Brightness ;;
+                    6|7|8|9|10) category=Media ;;
+                    1[2-6]) category=Workspaces ;;
+                    1[7-9]|2[0-3]) category=Windows ;;
+                    *) category=Custom ;;
+                esac
+                if [[ "${edge_labels[$edge]}" = Unused || "${edge_labels[$edge]}" = "$category" ]]; then
+                    edge_labels[$edge]="$category"
+                else edge_labels[$edge]=Mixed; fi
+            done
+        done
+    done
+}
+
 panel_actions() {
     local id initial=0
     menu_labels=('Leave unused') menu_values=(0)
-    for id in {1..30}; do
-        if [ -n "$(action_command "$id")" ]; then
-            menu_labels+=("$(action_name "$id")"); menu_values+=("$id")
-        fi
+    for id in "${!preset_names[@]}"; do
+        menu_labels+=("${preset_names[$id]}"); menu_values+=("$id")
     done
-    if [ "${1:-}" = custom ]; then menu_labels+=('Custom shell command'); menu_values+=(31); fi
-    for id in "${!menu_values[@]}"; do [ "${menu_values[$id]}" != "${2:-0}" ] || initial=$id; done
+    menu_labels+=('Custom shell command'); menu_values+=(31)
+    for id in "${!menu_values[@]}"; do [ "${menu_values[$id]}" != "$1" ] || initial=$id; done
     panel_menu 'Choose what happens' action "$initial"
 }
 
@@ -1305,36 +1070,7 @@ panel_desktop() {
     configure_desktop
     # Drop compositor-specific presets that are unavailable on the new desktop.
     for key in "${!bindings[@]}"; do
-        [ -n "$(action_command "${bindings[$key]}")" ] || unset 'bindings[$key]'
-    done
-}
-
-panel_edges() {
-    local edge_index="${1:-0}" direction key setting
-    local -a edges=(left right top bottom)
-    while ((edge_index<4)); do
-        ui_edge="${edges[$edge_index]}" ui_fingers=1
-        menu_labels=('Keep bindings and continue' 'Customize this edge' 'Clear this edge')
-        menu_values=(keep edit clear)
-        ui_notice=''
-        if ! panel_menu "${ui_edge^^} / EDGE CONTROLS" edge_controls; then
-            if ((edge_index==0)); then return 1; fi
-            edge_index=$((edge_index-1)); continue
-        fi
-        case "$answer" in
-            keep) edge_index=$((edge_index+1)) ;;
-            clear)
-                for direction in up down left right tap; do unset 'bindings[$ui_edge.$direction]'; done
-                for key in "${!advanced_commands[@]}"; do
-                    if [[ "$key" = "$ui_edge".* ]]; then unset 'advanced_commands[$key]'; fi
-                done
-                for setting in "${!advanced_tuning[@]}"; do
-                    if [[ "$setting" = "$ui_edge".* ]]; then unset 'advanced_tuning[$setting]'; fi
-                done
-                ui_action='Edge cleared'; ui_feedback='Edge cleared.'  ;;
-            edit) panel_binding edit "$ui_edge" ;;
-
-        esac
+        action_available "${bindings[$key]}" || unset 'bindings[$key]'
     done
 }
 
@@ -1363,189 +1099,164 @@ panel_tuning() {
     done
 }
 
-panel_binding() {
-    local operation="$1" state=0 key='' advanced_edge="${2:-left}" fingers="${3:-1}" gesture="${4:-tap}" cmd
-    local fixed_edge="${2:-}" existing id selected_action direction label
-    if [ -n "$fixed_edge" ]; then state=1; ui_edge="$fixed_edge"; fi
-    if [ -n "${4:-}" ]; then state=3; key="$advanced_edge.$fingers.$gesture"; fi
-    local -a tuning_keys=()
-    while :; do
-        case "$state" in
-            0)
-                menu_labels=(Left Right Top Bottom) menu_values=(left right top bottom)
-                if ! panel_menu 'Where does it begin?' edge; then return 0; fi
-                advanced_edge="$answer" state=1 ;;
-            1)
-                menu_labels=('One finger' 'Two fingers' 'Three fingers' 'Four fingers') menu_values=(1 2 3 4)
-                if ! panel_menu "${advanced_edge^} / How many fingers?" fingers "$((fingers-1))"; then
-                    [ -z "$fixed_edge" ] || return 0
-                    state=0; continue
-                fi
-                fingers="$answer" state=2 ;;
-            2)
-                menu_values=("${gesture_names[@]}") menu_labels=()
-                for gesture in "${gesture_names[@]}"; do
-                    label="${gesture//_/ }"
-                    existing="${advanced_commands[$advanced_edge.$fingers.$gesture]:-}"
-                    if [ -z "$existing" ] && [ "$fingers" = 1 ]; then
-                        direction="${gesture#swipe_}"
-                        if [ -n "${bindings[$advanced_edge.$direction]:-}" ]; then
-                            label+=" / $(action_name "${bindings[$advanced_edge.$direction]}")"
-                        fi
-                    elif [ -n "$existing" ]; then
-                        label+=" / $existing"
-                        for id in {1..30}; do
-                            if [ "$(action_command "$id")" = "$existing" ]; then label="${gesture//_/ } / $(action_name "$id")"; break; fi
-                        done
-                    fi
-                    menu_labels+=("$label")
-                done
-                menu_labels+=('Done with this edge'); menu_values+=("done")
-                if ! panel_menu "${advanced_edge^} / $fingers finger(s)" gesture; then state=1; continue; fi
-                [ "$answer" != "done" ] || return 0
-                gesture="$answer" key="$advanced_edge.$fingers.$answer"
-                if [ "$operation" = delete ]; then
-                    remove_advanced_binding; ui_feedback='✓ Binding removed.'; return 0
-                fi
-                state=3 ;;
-            3)
-                existing="${advanced_commands[$key]:-}" selected_action=0
-                if [ -z "$existing" ] && [ "$fingers" = 1 ]; then
-                    direction="${gesture#swipe_}"
-                    selected_action="${bindings[$advanced_edge.$direction]:-0}"
-                elif [ -n "$existing" ]; then
-                    selected_action=31
-                    for id in {1..30}; do
-                        if [ "$(action_command "$id")" = "$existing" ]; then selected_action="$id"; break; fi
-                    done
-                fi
-                if ! panel_actions custom "$selected_action"; then state=2; continue; fi
-                if [ "$answer" = 0 ]; then remove_advanced_binding; ui_feedback='✓ Binding cleared.'; return 0; fi
-                if [ "$answer" = 31 ]; then
-                    ui_input_initial="${advanced_commands[$key]:-}"
-                    if ! ask 'Shell command'; then ui_input_initial=''; continue; fi
-                    ui_input_initial=''
-                    if [[ ! "$answer" =~ [^[:space:]] ]]; then ui_notice='Enter a nonempty shell command.'; continue; fi
-                    cmd="$answer"
-                else cmd="$(action_command "$answer")"; fi
-                advanced_commands[$key]="$cmd" ui_action="$cmd" ui_feedback='✓ Binding assigned.'
-                case "$gesture" in
-                    tap) tuning_keys=(tap_distance tap_ms) ;;
-                    double_tap) tuning_keys=(tap_distance tap_ms double_tap_ms) ;;
-                    hold) tuning_keys=(tap_distance hold_ms) ;;
-                    slide_*) tuning_keys=(step_distance) ;;
-                    swipe_*) tuning_keys=(swipe_distance) ;;
-                esac
-                panel_tuning optional "${tuning_keys[@]}"
-                if [ -n "$fixed_edge" ] && [ -z "${4:-}" ]; then state=2; else return 0; fi ;;
-        esac
+# Accessed through the namerefs in panel_snapshot.
+# shellcheck disable=SC2034
+declare -A saved_bindings=() saved_advanced_commands=() saved_advanced_brightness=() saved_advanced_tuning=()
+can_undo=0
+panel_snapshot() {
+    local array entry
+    for array in bindings advanced_commands advanced_brightness advanced_tuning; do
+        local -n src="$1$array" dest="$2$array"
+        dest=()
+        # shellcheck disable=SC2034,SC2004
+        for entry in "${!src[@]}"; do dest[$entry]="${src[$entry]}"; done
     done
 }
 
-panel_advanced() {
+panel_undo() {
+    if [ "$can_undo" = 1 ]; then
+        panel_snapshot saved_ ''
+        can_undo=0
+        panel_refresh
+        ui_feedback='Last binding change undone.'
+    else ui_feedback='Nothing to undo.'; fi
+}
+
+panel_edit() {
+    local key="$1" advanced_edge fingers gesture setting id cmd
+    local -a tuning_keys
+    IFS=. read -r advanced_edge fingers gesture <<< "$key"
+    ui_edge="$advanced_edge" ui_fingers="$fingers" ui_gesture="$gesture"
+    panel_actions "${effective_ids[$key]:-0}" || return 0
+    id="$answer"
+    if [ "$id" = 31 ]; then
+        if [ -z "${advanced_brightness[$key]:-}" ]; then ui_input_initial="${advanced_commands[$key]:-}"; fi
+        while :; do
+            if ! ask 'Shell command'; then ui_input_initial=''; return 0; fi
+            ui_input_initial=''
+            if [[ "$answer" =~ [^[:space:]] ]]; then cmd="$answer"; break; fi
+            ui_notice='Enter a nonempty shell command.'
+        done
+    fi
+    panel_snapshot '' saved_
+    can_undo=1
+    if [ "$id" = 0 ]; then
+        remove_advanced_binding
+        ui_feedback='Binding cleared.  U Undo'
+    else
+        if [ "$fingers" = 1 ]; then unset 'bindings[$advanced_edge.${gesture#swipe_}]'; fi
+        unset 'advanced_brightness[$key]'
+        if [ "$id" = 31 ]; then advanced_commands[$key]="$cmd"
+        elif (( id >= 32 )); then
+            advanced_brightness[$key]="${preset_specs[$id]}"
+            advanced_commands[$key]="$(brightness_summary "${preset_specs[$id]}")"
+        else advanced_commands[$key]="${preset_commands[$id]}"; fi
+        case "$gesture" in
+            tap) tuning_keys=(tap_distance tap_ms) ;;
+            double_tap) tuning_keys=(tap_distance tap_ms double_tap_ms) ;;
+            hold) tuning_keys=(tap_distance hold_ms) ;;
+            slide_*) tuning_keys=(step_distance) ;;
+            swipe_*) tuning_keys=(swipe_distance) ;;
+        esac
+        panel_tuning optional "${tuning_keys[@]}"
+        ui_feedback='Binding assigned.  U Undo'
+    fi
+    panel_refresh
+}
+
+panel_gestures() {
+    local gesture key selection=0
+    ui_edge="$1" ui_fingers=1
     while :; do
-        menu_labels=('Continue to review' 'Add or edit a binding' 'Delete a binding' 'Shared sensitivity')
-        menu_values=(review edit delete sensitivity)
-        panel_menu 'Make it yours' advanced || return 1
+        menu_labels=() menu_values=("${pixel_gestures[@]}" "done")
+        for gesture in "${pixel_gestures[@]}"; do
+            key="$ui_edge.$ui_fingers.$gesture"
+            menu_labels+=("${gesture//_/ } / ${effective_names[$key]:-·}")
+        done
+        menu_labels+=('Done')
+        panel_menu 'Choose a gesture' gesture "$selection" || return 0
+        selection=$ui_selected
         case "$answer" in
-            review) return 0 ;;
-            edit|delete) panel_binding "$answer" ;;
-            sensitivity) panel_tuning '' "${recognition_keys[@]}" ;;
+            done) return 0 ;;
+            finger) continue ;;
+            undo) panel_undo ;;
+            *) panel_edit "$ui_edge.$ui_fingers.$answer" ;;
         esac
     done
 }
 
 panel_review() {
-    local edge direction key selection=0
+    local key selection=0 advanced_edge fingers gesture setting
     while :; do
         if [ "$declarative" -eq 1 ]; then
-            menu_labels=('Print Home Manager configuration' 'Back to bindings' Cancel)
+            menu_labels=('Print Home Manager config' 'Back to bindings' Cancel)
             menu_values=(1 back 3)
         else
             menu_labels=('Save preview only' 'Apply configuration' 'Back to bindings' Cancel)
             menu_values=(2 1 back 3)
         fi
+        menu_labels+=('Shared sensitivity' 'Clear an edge')
+        menu_values+=(sensitivity clear)
         if context_swipes_available; then
             menu_labels+=('Context Swipes / Brave tabs')
             menu_values+=(context_swipes)
         fi
-        for edge in left right top bottom; do
-            for direction in up down left right tap; do
-                key="$edge.$direction"
-                # An explicit one-finger binding wins over a legacy binding.
-                local gesture="swipe_$direction"
-                [ "$direction" != tap ] || gesture=tap
-                if [ -n "${bindings[$key]:-}" ] && [ -z "${advanced_commands[$edge.1.$gesture]:-}" ]; then
-                    menu_labels+=("$edge / 1 / $direction / $(action_name "${bindings[$key]}")")
-                    menu_values+=("legacy:$key")
-                fi
-            done
+        for key in "${ordered_keys[@]}"; do
+            local label="${key//./ }"
+            menu_labels+=("${label//_/ } / ${effective_names[$key]}")
+            menu_values+=("$key")
         done
-        # Enumerating the schema keeps review order stable across runs.
-        local fingers gesture
-        for edge in left right top bottom; do
-            for fingers in 1 2 3 4; do
-                for gesture in "${gesture_names[@]}"; do
-                    key="$edge.$fingers.$gesture"
-                    if [ -n "${advanced_commands[$key]:-}" ]; then
-                        menu_labels+=("$edge / $fingers / ${gesture//_/ }")
-                        menu_values+=("binding:$key")
-                    fi
-                done
-            done
-        done
-        panel_menu 'Review controls / Select a binding to edit' review "$selection" || return 1
+        panel_menu 'Review setup' review "$selection" || return 1
+        selection=$ui_selected
         case "$answer" in
             back) return 1 ;;
-            3) panel_cleanup; printf 'Cancelled; configuration untouched.\n'; exit 0 ;;
+            3) exit 0 ;;
             1|2) save_choice="$answer"; return 0 ;;
-            context_swipes) selection=$ui_selected; context_swipes_menu ;;
-            binding:*)
-                local selected_key="${answer#binding:}" edge fingers gesture
-                IFS=. read -r edge fingers gesture <<< "$selected_key"
-                panel_binding edit "$edge" "$fingers" "$gesture"
-                selection=0 ;;
-            *) selection=$ui_selected ;;
+            sensitivity) panel_tuning '' "${recognition_keys[@]}" ;;
+            clear)
+                menu_labels=(Left Right Top Bottom Cancel) menu_values=(left right top bottom cancel)
+                panel_menu 'Clear all on this edge?' clear 4 || continue
+                [ "$answer" != cancel ] || continue
+                panel_snapshot '' saved_
+                can_undo=1
+                for key in "${ordered_keys[@]}"; do
+                    IFS=. read -r advanced_edge fingers gesture <<< "$key"
+                    if [ "$advanced_edge" = "$answer" ]; then remove_advanced_binding; fi
+                done
+                panel_refresh
+                ui_feedback='Edge cleared.  U Undo' ;;
+            context_swipes) context_swipes_menu; ui_notice="$brave_status" ;;
+            undo) panel_undo ;;
+            *) panel_edit "$answer" ;;
         esac
     done
 }
 
 panel_wizard() {
-    local stage=0
-    if [ "$editing_existing" -eq 1 ]; then stage=3; fi
-    if [ "$editing_existing" -eq 0 ]; then
-        menu_labels=('Begin setup' Cancel) menu_values=(begin cancel)
-        if ! panel_menu 'Your trackpad, tuned to you.' welcome || [ "$answer" = cancel ]; then exit 0; fi
+    local edge selection=0
+    if [ "$editing_existing" = 0 ] && [ "$desktop_explicit" = 0 ]; then
+        panel_desktop || exit 0
+        set_desktop_defaults
     fi
+    panel_presets
+    panel_refresh
     while :; do
-        case "$stage" in
-            0)
-                ui_stage=1
-                if ! panel_desktop; then
-                    menu_labels=('Continue setup' Cancel) menu_values=(continue cancel)
-                    if panel_menu 'Leave setup?' welcome && [ "$answer" = cancel ]; then exit 0; fi
-                    continue
-                fi
-                if [ "$panel_defaults_set" -eq 0 ]; then set_desktop_defaults; panel_defaults_set=1; fi
-                stage=1 ;;
-            1) ui_stage=2; if panel_edges; then stage=2; else stage=0; fi ;;
-            2) ui_stage=3; if panel_advanced; then stage=3; else stage=1; fi ;;
-            3) ui_stage=4; if panel_review; then return 0; else stage=2; fi ;;
+        menu_labels=() menu_values=(left right top bottom review)
+        for edge in left right top bottom; do
+            menu_labels+=("${edge^} / ${edge_labels[$edge]}")
+        done
+        menu_labels+=('Review setup / →')
+        panel_menu 'Choose an edge' edge "$selection" || exit 0
+        selection=$ui_selected
+        case "$answer" in
+            review) if panel_review; then return 0; fi ;;
+            undo) panel_undo ;;
+            *) panel_gestures "$answer" ;;
         esac
     done
 }
 
-# The original welcome wordmark is shared by both presentations.
-mapfile -t welcome_logo <<'ART'
-░▒▓███████▓▒░░▒▓████████▓▒░▒▓████████▓▒░▒▓████████▓▒░▒▓█▓▒░
-░▒▓█▓▒░░▒▓█▓▒░▒▓█▓▒░             ░▒▓█▓▒░▒▓█▓▒░      ░▒▓█▓▒░
-░▒▓█▓▒░░▒▓█▓▒░▒▓█▓▒░           ░▒▓██▓▒░░▒▓█▓▒░      ░▒▓█▓▒░
-░▒▓███████▓▒░░▒▓██████▓▒░    ░▒▓██▓▒░  ░▒▓██████▓▒░ ░▒▓█▓▒░
-░▒▓█▓▒░░▒▓█▓▒░▒▓█▓▒░       ░▒▓██▓▒░    ░▒▓█▓▒░      ░▒▓█▓▒░
-░▒▓█▓▒░░▒▓█▓▒░▒▓█▓▒░      ░▒▓█▓▒░      ░▒▓█▓▒░      ░▒▓█▓▒░
-░▒▓███████▓▒░░▒▓████████▓▒░▒▓████████▓▒░▒▓████████▓▒░▒▓████████▓▒░
-ART
-save_choice='' panel_defaults_set=0
+save_choice=''
 load_existing
 if panel_init; then
     panel_wizard
@@ -1561,11 +1272,17 @@ if [ "$declarative" -eq 1 ]; then
 # Import Bezel's Home Manager module, then add:
 services.bezel.enable = true;
 NIX
-    if [ "$brave_tabs" = enable ]; then
-        printf 'home.packages = with pkgs; [ wireplumber brightnessctl playerctl wtype ];\n'
-    else
-        printf 'home.packages = with pkgs; [ wireplumber brightnessctl playerctl ];\n'
-    fi
+    nix_pkgs='wireplumber brightnessctl playerctl'
+    has_ddc=0
+    for key in "${!bindings[@]}"; do
+        if [[ "${bindings[$key]}" =~ ^(3[2-7]|40)$ ]]; then has_ddc=1; fi
+    done
+    for key in "${!advanced_brightness[@]}"; do
+        if [[ "${advanced_brightness[$key]}" != internal$'\t'* ]]; then has_ddc=1; fi
+    done
+    if [ "$has_ddc" -eq 1 ]; then nix_pkgs="$nix_pkgs ddcutil"; fi
+    if [ "$brave_tabs" = enable ]; then nix_pkgs="$nix_pkgs wtype"; fi
+    printf 'home.packages = with pkgs; [ %s ];\n' "$nix_pkgs"
     cat <<'NIX'
 services.bezel.config = {
   zones = { left_width = 0.08; right_width = 0.08; top_height = 0.08; bottom_height = 0.08; };
@@ -1608,7 +1325,7 @@ if [ -e "$config_file" ] || [ -L "$config_file" ]; then
         ''|2)
             preview="$(mktemp "$config_dir/config.preview.XXXXXX.toml")"
             mv "$generated" "$preview"
-            echo "Preview saved to $preview. Your active config is unchanged; run onboarding again and choose 1 to apply it." ;;
+            echo "Preview saved to $preview. Your active config is unchanged; run onboarding again and choose Apply to install changes." ;;
         1)
             backup="$(mktemp "$config_file.backup.XXXXXX")"
             cp -p "$config_file" "$backup"

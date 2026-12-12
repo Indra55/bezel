@@ -177,6 +177,50 @@ cmd = "keep Firefox swipe"
         self.assertIn('apps."brave-browser".bindings = [', output)
         self.assertIn('cmd = "wtype -M ctrl -P Page_Down -p Page_Down -m ctrl";', output)
 
+    def test_multimonitor_brightness_presets_toml_and_nix(self):
+        # Assign all-monitors up (32), external down (37), focused up (34), and sync (40) on niri.
+        answers = ["1"] * 4 + [
+            "1", "2", "1", "12", "32", "",  # right / 1 / slide_up -> all +10%
+            "1", "2", "2", "13", "37", "",  # right / 2 / slide_down -> external -10%
+            "1", "2", "3", "4", "34", "",   # right / 3 / swipe_up -> focused +10%
+            "1", "2", "3", "1", "40", "", "", # right / 3 / tap -> sync all
+            "4",
+        ]
+        self.run_wizard(answers, desktop="niri")
+        bindings = tomllib.loads(self.config.read_text())["bindings"]
+        by_key = {(b["fingers"], b["gesture"]): b for b in bindings}
+        self.assertEqual(by_key[(1, "slide_up")], dict(
+            zone="right", fingers=1, gesture="slide_up",
+            action="brightness", target="all", delta="+10%",
+        ))
+        self.assertEqual(by_key[(2, "slide_down")], dict(
+            zone="right", fingers=2, gesture="slide_down",
+            action="brightness", target="external", delta="-10%",
+        ))
+        self.assertEqual(by_key[(3, "swipe_up")], dict(
+            zone="right", fingers=3, gesture="swipe_up",
+            action="brightness", target="focused", delta="+10%",
+        ))
+        self.assertEqual(by_key[(3, "tap")], dict(
+            zone="right", fingers=3, gesture="tap",
+            action="brightness", target="all", sync=True,
+        ))
+
+        nix_out = self.run_wizard(answers, nix=True, desktop="niri")
+        self.assertIn("playerctl ddcutil ];", nix_out)
+        self.assertIn('action = "brightness"; target = "all"; delta = "+10%";', nix_out)
+        self.assertIn('action = "brightness"; target = "focused"; delta = "+10%";', nix_out)
+        self.assertIn('action = "brightness"; target = "all"; sync = true;', nix_out)
+
+    def test_focused_brightness_preset_rejected_on_generic_desktop(self):
+        self.config.unlink(missing_ok=True)
+        # Try 34 (focused brightness up) on generic desktop -> rejected, then choose 32 (all).
+        self.run_wizard(["1"] * 4 + ["1", "2", "2", "4", "34", "32", "", "4"], desktop="generic")
+        binding = tomllib.loads(self.config.read_text())["bindings"][0]
+        self.assertEqual(binding["action"], "brightness")
+        self.assertEqual(binding["target"], "all")
+        self.assertEqual(binding["delta"], "+10%")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ Options:
   --configure [OPTIONS]  Open Gesture Studio to edit your gesture bindings
   --check-config         Validate the selected configuration without starting
   --list-devices         List readable, compatible trackpads without grabbing them
+  --list-displays        List controllable internal and external displays for brightness actions
   --config PATH          Use this file for startup, reloads, validation, or editing
   --status               Show the user service, open input device, and config inspected
   --restart              Restart the bezel.service user service (or start it if stopped)
@@ -32,7 +33,7 @@ Gesture Studio options (after --configure):
 
 Example: bezel --config ./gestures.toml --configure --plain";
 
-pub fn handle_args() -> Result<Option<(PathBuf, Config)>> {
+pub async fn handle_args() -> Result<Option<(PathBuf, Config)>> {
     let mut args = std::env::args_os().skip(1);
     let mut config_path = None;
     let mut action = None;
@@ -56,7 +57,10 @@ pub fn handle_args() -> Result<Option<(PathBuf, Config)>> {
                 }
                 return configure(config_path, rest);
             }
-            Some("--check-config" | "--list-devices" | "--status" | "--restart" | "--stop") => {
+            Some(
+                "--check-config" | "--list-devices" | "--list-displays" | "--status" | "--restart"
+                | "--stop",
+            ) => {
                 ensure!(
                     action.is_none(),
                     "Choose one action. Run bezel --help for usage."
@@ -93,6 +97,10 @@ pub fn handle_args() -> Result<Option<(PathBuf, Config)>> {
             ensure!(!explicit, "--config cannot be used with --list-devices");
             crate::device::list_trackpads()?;
         }
+        Some("--list-displays") => {
+            ensure!(!explicit, "--config cannot be used with --list-displays");
+            crate::brightness::list_displays().await?;
+        }
         Some("--status") => crate::status::show(&path)?,
         Some(action @ ("--restart" | "--stop")) => {
             ensure!(!explicit, "--config cannot be used with {action}; the service uses its installed configuration");
@@ -119,7 +127,8 @@ fn configure(
     config_path: Option<PathBuf>,
     args: Vec<OsString>,
 ) -> Result<Option<(PathBuf, Config)>> {
-    let helper = std::env::current_exe()?.with_file_name("bezel-onboard");
+    let executable = std::env::current_exe()?;
+    let helper = executable.with_file_name("bezel-onboard");
     let mut command = if helper.is_file() {
         Command::new(helper)
     } else {
@@ -130,6 +139,7 @@ fn configure(
     if let Some(path) = config_path {
         command.arg("--config").arg(path);
     }
+    command.env("BEZEL_STUDIO_BIN", executable);
     let error = command.args(args).exec();
     Err(error).context("Could not open Gesture Studio (Bash is required)")
 }

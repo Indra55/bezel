@@ -7,7 +7,8 @@ https://github.com/user-attachments/assets/f56bbd12-6394-4726-b41b-ba38439b61e5
 ## Features
 
 - Taps, double taps, holds, eight swipe directions, and repeating slides.
-- Gesture Studio: a terminal wizard with gesture previews, 30 action presets, and custom commands.
+- Gesture Studio: a terminal wizard with animated 3D pixel art, gesture previews, 39 searchable presets, and custom commands.
+- Built-in [multi-monitor brightness](docs/guide.md#multi-monitor-brightness) control across laptop panels and external DDC/CI displays (`all`, `focused`, `internal`, `external`, or per-monitor).
 - Different bindings for each edge and finger count, with shared or per-binding sensitivity.
 - [Context Swipes](docs/guide.md#app-aware-edges) for per-app bindings on Niri and Hyprland.
 - NixOS and Home Manager support, plus compatible legacy one-finger configuration.
@@ -54,6 +55,7 @@ Use `bezel --help` to see available options. Gesture Studio requires Bash and Py
 | `bezel --configure` | Edit gesture bindings in Gesture Studio |
 | `bezel --check-config` | Validate the config without starting the daemon |
 | `bezel --list-devices` | List readable, compatible trackpad names and paths |
+| `bezel --list-displays` | List controllable internal and external displays for brightness actions |
 | `bezel --config ./gestures.toml` | Start with an alternate config and reload it on changes |
 | `bezel --status` | Inspect the user service, its open input device, and the config on disk |
 | `bezel --restart` | Restart the user service, or start it if stopped |

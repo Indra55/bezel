@@ -4,6 +4,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
+mod brightness;
 mod cli;
 mod config;
 mod device;
@@ -12,6 +13,7 @@ mod focus;
 mod gesture;
 mod passthrough;
 mod status;
+mod studio;
 
 use config::load_config;
 use device::run_input_reader;
@@ -19,9 +21,16 @@ use dispatcher::run_dispatcher;
 use focus::Compositor;
 use gesture::{ActionCommand, Gesture, GestureEvent};
 
+fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--studio-menu")) {
+        return studio::run();
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
-    let Some((config_path, initial_config)) = cli::handle_args()? else {
+async fn run() -> Result<()> {
+    let Some((config_path, initial_config)) = cli::handle_args().await? else {
         return Ok(());
     };
 
@@ -42,14 +51,31 @@ async fn main() -> Result<()> {
     let compositor = Compositor::detect();
     if let Some(compositor) = compositor.clone() {
         tokio::spawn(compositor.monitor(config_rx.clone(), focus_tx));
-    } else if !initial_config.apps.is_empty() {
-        warn!("App profiles require access to a Niri or Hyprland session");
+    } else {
+        if !initial_config.apps.is_empty() {
+            warn!("App profiles require access to a Niri or Hyprland session");
+        }
+        if initial_config.has_focused_brightness() {
+            warn!("Brightness target 'focused' requires access to a Niri or Hyprland session");
+        }
     }
-    let input_reader = tokio::spawn(run_input_reader(config_rx, gesture_tx, focus_rx.clone()));
+    let input_reader = tokio::spawn(run_input_reader(
+        config_rx.clone(),
+        gesture_tx,
+        focus_rx.clone(),
+    ));
 
     let osd_config = initial_config.osd.clone();
+    let dispatcher_config_rx = config_rx.clone();
     tokio::spawn(async move {
-        run_dispatcher(action_rx, osd_config, compositor, focus_rx).await;
+        run_dispatcher(
+            action_rx,
+            dispatcher_config_rx,
+            osd_config,
+            compositor,
+            focus_rx,
+        )
+        .await;
     });
 
     // Setup hot-reloading for config
@@ -80,8 +106,12 @@ async fn main() -> Result<()> {
 
     while let Some(event) = gesture_rx.recv().await {
         info!(
-            "Matched {:?} in {:?} (fingers: {}, magnitude: {:.2}) to command: {}",
-            event.gesture, event.zone, event.finger_count, event.magnitude, event.action.cmd
+            "Matched {:?} in {:?} (fingers: {}, magnitude: {:.2}) to action: {}",
+            event.gesture,
+            event.zone,
+            event.finger_count,
+            event.magnitude,
+            event.action.describe()
         );
         let name = format!("{:?}", event.gesture);
         let message = if event.finger_count == 1
@@ -99,7 +129,7 @@ async fn main() -> Result<()> {
             format!("{:?} {} ({} fingers)", event.zone, name, event.finger_count)
         };
         let cmd = ActionCommand {
-            cmd: event.action.cmd,
+            action: event.action,
             osd_message: Some(message),
             target: event.target,
         };

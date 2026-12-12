@@ -80,6 +80,30 @@ impl Compositor {
         }
     }
 
+    pub async fn focused_output(&self) -> Result<Option<String>> {
+        timeout(IPC_TIMEOUT, async {
+            match self {
+                Self::Niri(path) => {
+                    let (mut reply, _) = niri_request(path, b"\"FocusedOutput\"\n").await?;
+                    let output = reply
+                        .get_mut("FocusedOutput")
+                        .context("Missing FocusedOutput in niri response")?;
+                    let output: Option<NiriOutput> = serde_json::from_value(output.take())?;
+                    Ok(output.map(|o| o.name).filter(|name| !name.is_empty()))
+                }
+                Self::Hyprland(instance) => {
+                    let mut stream = UnixStream::connect(instance.join(".socket.sock")).await?;
+                    stream.write_all(b"j/monitors").await?;
+                    let mut reply = Vec::new();
+                    stream.read_to_end(&mut reply).await?;
+                    hypr_focused_output(&reply)
+                }
+            }
+        })
+        .await
+        .context("Timed out querying the focused output")?
+    }
+
     pub async fn focused_window(&self) -> Result<Option<FocusedWindow>> {
         timeout(IPC_TIMEOUT, async {
             match self {
@@ -177,6 +201,11 @@ async fn niri_request(
 }
 
 #[derive(Deserialize)]
+struct NiriOutput {
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct NiriWindow {
     id: u64,
     app_id: Option<String>,
@@ -238,6 +267,19 @@ fn hypr_address(address: &str) -> Option<String> {
         return None;
     }
     Some(format!("0x{}", raw.to_ascii_lowercase()))
+}
+
+fn hypr_focused_output(reply: &[u8]) -> Result<Option<String>> {
+    let monitors: Vec<Value> = serde_json::from_slice(reply)?;
+    Ok(monitors
+        .into_iter()
+        .find(|m| m.get("focused").and_then(Value::as_bool) == Some(true))
+        .and_then(|m| {
+            m.get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        }))
 }
 
 fn hypr_window(reply: &[u8]) -> Result<Option<FocusedWindow>> {
@@ -379,6 +421,50 @@ mod tests {
             events.write_all(b"activewindowv2>>\n").await.unwrap();
             expect_focus(&mut focus, None).await;
             monitor.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn niri_and_hyprland_report_focused_output() {
+        timeout(Duration::from_secs(5), async {
+            let dir = SocketDir::new();
+            let niri_path = dir.0.join("niri.sock");
+            let niri_socket = UnixListener::bind(&niri_path).unwrap();
+            let niri = Compositor::Niri(niri_path);
+            let (output, ()) = tokio::join!(
+                niri.focused_output(),
+                respond(
+                    &niri_socket,
+                    b"\"FocusedOutput\"\n",
+                    b"{\"Ok\":{\"FocusedOutput\":{\"name\":\"DP-1\"}}}\n",
+                ),
+            );
+            assert_eq!(output.unwrap().as_deref(), Some("DP-1"));
+
+            let (none, ()) = tokio::join!(
+                niri.focused_output(),
+                respond(
+                    &niri_socket,
+                    b"\"FocusedOutput\"\n",
+                    b"{\"Ok\":{\"FocusedOutput\":null}}\n",
+                ),
+            );
+            assert_eq!(none.unwrap(), None);
+
+            let hypr_dir = SocketDir::new();
+            let hypr_socket = UnixListener::bind(hypr_dir.0.join(".socket.sock")).unwrap();
+            let hypr = Compositor::Hyprland(hypr_dir.0.clone());
+            let (output, ()) = tokio::join!(
+                hypr.focused_output(),
+                respond(
+                    &hypr_socket,
+                    b"j/monitors",
+                    br#"[{"name":"eDP-1","focused":false},{"name":"HDMI-A-1","focused":true}]"#,
+                ),
+            );
+            assert_eq!(output.unwrap().as_deref(), Some("HDMI-A-1"));
         })
         .await
         .unwrap();

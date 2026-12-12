@@ -3,12 +3,14 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
-use crate::config::OsdConfig;
+use crate::brightness::BrightnessController;
+use crate::config::{ActionSpec, Config, OsdConfig};
 use crate::focus::{Compositor, Focus};
 use crate::gesture::ActionCommand;
 
 pub async fn run_dispatcher(
     mut rx: tokio::sync::mpsc::Receiver<ActionCommand>,
+    config_rx: watch::Receiver<Config>,
     osd_config: OsdConfig,
     compositor: Option<Compositor>,
     focus: watch::Receiver<Focus>,
@@ -16,17 +18,19 @@ pub async fn run_dispatcher(
     info!("Action dispatcher started");
     let osd_config = Arc::new(osd_config);
     let compositor = compositor.map(Arc::new);
+    let brightness = Arc::new(BrightnessController::new());
 
     while let Some(action) = rx.recv().await {
         let osd_config = osd_config.clone();
         let compositor = compositor.clone();
         let focus = focus.clone();
+        let brightness = brightness.clone();
+        let brightness_bounds = config_rx.borrow().brightness;
         tokio::spawn(async move {
-            let cmd = action.cmd;
-            let mut command = Command::new("sh");
-            command.arg("-c").arg(&cmd);
             if let Some(target) = &action.target {
-                let Some(compositor) = compositor else { return };
+                let Some(compositor) = compositor.as_deref() else {
+                    return;
+                };
                 match compositor.verify_focus(&focus, target).await {
                     Ok(true) => {}
                     Ok(false) => {
@@ -38,27 +42,47 @@ pub async fn run_dispatcher(
                         return;
                     }
                 }
-                command
-                    .env("BEZEL_APP_ID", &target.app_id)
-                    .env("BEZEL_WINDOW_ID", &target.id);
             }
-            info!("Executing action: {}", cmd);
-            let output = command.output();
-            if osd_config.enabled {
-                if let Some(msg) = action.osd_message {
-                    send_osd(&osd_config, msg);
-                }
-            }
-            match output.await {
-                Ok(output) => {
-                    if !output.status.success() {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        error!("Command failed ({}): {}", cmd, stderr);
-                    } else {
-                        debug!("Command success: {}", cmd);
+
+            match action.action {
+                ActionSpec::Command { cmd } => {
+                    let mut command = Command::new("sh");
+                    command.arg("-c").arg(&cmd);
+                    if let Some(target) = &action.target {
+                        command
+                            .env("BEZEL_APP_ID", &target.app_id)
+                            .env("BEZEL_WINDOW_ID", &target.id);
+                    }
+                    info!("Executing action: {}", cmd);
+                    let output = command.output();
+                    if osd_config.enabled {
+                        if let Some(msg) = action.osd_message {
+                            send_osd(&osd_config, msg);
+                        }
+                    }
+                    match output.await {
+                        Ok(output) => {
+                            if !output.status.success() {
+                                let stderr = String::from_utf8_lossy(&output.stderr);
+                                error!("Command failed ({}): {}", cmd, stderr);
+                            } else {
+                                debug!("Command success: {}", cmd);
+                            }
+                        }
+                        Err(e) => error!("Failed to execute command {}: {}", cmd, e),
                     }
                 }
-                Err(e) => error!("Failed to execute command {}: {}", cmd, e),
+                ActionSpec::Brightness { target, change } => {
+                    info!("Applying brightness: target={}, change={}", target, change);
+                    if osd_config.enabled {
+                        if let Some(msg) = action.osd_message {
+                            send_osd(&osd_config, msg);
+                        }
+                    }
+                    brightness
+                        .apply(target, change, brightness_bounds, compositor.as_deref())
+                        .await;
+                }
             }
         });
     }

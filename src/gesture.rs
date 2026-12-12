@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-use crate::config::{Config, GestureAction, Recognition};
+use crate::config::{ActionSpec, Config, Recognition};
 use crate::focus::{same_focus, Focus, FocusedWindow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -63,12 +63,12 @@ pub struct GestureEvent {
     pub gesture: Gesture,
     pub magnitude: f32,
     pub finger_count: u8,
-    pub action: GestureAction,
+    pub action: ActionSpec,
     pub target: Focus,
 }
 
 pub struct ActionCommand {
-    pub cmd: String,
+    pub action: ActionSpec,
     pub osd_message: Option<String>,
     pub target: Focus,
 }
@@ -137,7 +137,7 @@ pub fn determine_zone(x: f32, y: f32, config: &Config) -> Option<Zone> {
 }
 
 struct GestureBinding<'a> {
-    action: GestureAction,
+    action: ActionSpec,
     settings: Recognition,
     target: Option<&'a Arc<FocusedWindow>>,
 }
@@ -655,20 +655,20 @@ mod tests {
             ..finger(id, 0.7, 0.98)
         };
         let first = recognizer.update(&[released(1)], 100, &config);
-        assert_eq!(first[0].action.cmd, "next tab");
+        assert_eq!(first[0].action.describe(), "next tab");
         assert!(Arc::ptr_eq(first[0].target.as_ref().unwrap(), &browser));
 
         // A reset after input overflow keeps observing focus for future gestures.
         recognizer.reset();
         recognizer.update(&[finger(2, 0.4, 0.98)], 200, &config);
         let second = recognizer.update(&[released(2)], 300, &config);
-        assert_eq!(second[0].action.cmd, "seek forward");
+        assert_eq!(second[0].action.describe(), "seek forward");
         assert!(Arc::ptr_eq(second[0].target.as_ref().unwrap(), &player));
 
         tx.send_replace(None);
         recognizer.update(&[finger(3, 0.4, 0.98)], 400, &config);
         let third = recognizer.update(&[released(3)], 500, &config);
-        assert_eq!(third[0].action.cmd, "global");
+        assert_eq!(third[0].action.describe(), "global");
         assert!(third[0].target.is_none());
     }
 
